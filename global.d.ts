@@ -1,4 +1,5 @@
 // global.d.ts
+// global.d.ts
 interface Window {
   ethereum?: {
     request: (args: { method: string; params?: unknown[] }) => Promise<any>;

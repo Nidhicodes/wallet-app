@@ -1,3 +1,5 @@
+// app/layout.tsx
+// app/layout.tsx
 import type { Metadata } from "next";
 import Providers from "./providers";
 import "../styles/globals.css";

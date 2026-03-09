@@ -1,3 +1,5 @@
+// components/WalletButton.tsx
+// components/WalletButton.tsx
 "use client";
 
 import { useState, useEffect } from "react";

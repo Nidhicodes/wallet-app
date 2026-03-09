@@ -1,3 +1,5 @@
+// components/WalletGate.tsx
+// components/WalletGate.tsx
 "use client";
 
 import { ReactNode } from "react";

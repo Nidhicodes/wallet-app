@@ -1,44 +1,43 @@
 // pages/api/wallet/verify.ts
 import type { NextApiRequest, NextApiResponse } from "next";
 import { verifyMessage } from "ethers";
-import { nonceStore } from "../../../lib/nonceStore";
-
-interface WalletRecord {
-  address: string;
-  chainId: number;
-  userId: string;
-  verifiedAt: string;
-  registeredAt: string;
-}
-
-const walletRegistry = new Map<string, WalletRecord>();
+import { getServerSession } from "next-auth/next";
+import { authOptions } from "../../../lib/auth";
+import prisma from "../../../lib/prisma";
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
-  // ── GET /api/wallet/verify?address=0x... ─────────────────────────────────
+  // ── GET /api/wallet/verify?address=0x... — check registration status ──────
   if (req.method === "GET") {
     const address = (req.query.address as string | undefined)?.toLowerCase();
+
     if (!address || !/^0x[a-f0-9]{40}$/.test(address)) {
       return res.status(400).json({ error: "Invalid or missing address." });
     }
-    const record = walletRegistry.get(address);
+
+    const record = await prisma.walletAddress.findUnique({
+      where: { address },
+      include: { user: { select: { id: true, email: true, name: true } } },
+    });
+
     if (!record) return res.status(200).json({ registered: false });
+
     return res.status(200).json({
       registered: true,
       userId: record.userId,
       chainId: record.chainId,
       registeredAt: record.registeredAt,
       verifiedAt: record.verifiedAt,
+      linkedAccount: record.user ?? null,
     });
   }
 
-  // ── POST /api/wallet/verify ───────────────────────────────────────────────
+  // ── POST /api/wallet/verify — verify signature + register wallet ──────────
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed." });
   }
 
   const { address, signature, message, chainId } = req.body ?? {};
 
-  // 1. Input validation
   if (!address || !signature || !message || !chainId) {
     return res.status(400).json({
       error: "Missing required fields: address, signature, message, chainId.",
@@ -51,22 +50,27 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     return res.status(400).json({ error: "Invalid wallet address format." });
   }
 
-  // 2. Validate nonce
-  const stored = nonceStore.get(normalizedAddress);
-  if (!stored) {
+  // Validate nonce from DB
+  const storedNonce = await prisma.nonce.findUnique({
+    where: { address: normalizedAddress },
+  });
+
+  if (!storedNonce) {
     return res.status(400).json({
       error: "No nonce found for this address. Please request a new nonce.",
     });
   }
-  if (stored.expiresAt < Date.now()) {
-    nonceStore.delete(normalizedAddress);
+
+  if (storedNonce.expiresAt < new Date()) {
+    await prisma.nonce.delete({ where: { address: normalizedAddress } });
     return res.status(400).json({ error: "Nonce has expired. Please request a new one." });
   }
-  if (!(message as string).includes(stored.nonce)) {
+
+  if (!(message as string).includes(storedNonce.nonce)) {
     return res.status(400).json({ error: "Nonce mismatch. Possible replay attack detected." });
   }
 
-  // 3. Cryptographic verification
+  // Cryptographic signature verification
   let recoveredAddress: string;
   try {
     recoveredAddress = verifyMessage(message as string, signature as string).toLowerCase();
@@ -78,34 +82,49 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     return res.status(401).json({ error: "Signature verification failed. Address mismatch." });
   }
 
-  // 4. Consume nonce immediately (prevent replay)
-  nonceStore.delete(normalizedAddress);
+  // Consume nonce immediately — prevents replay attacks
+  await prisma.nonce.delete({ where: { address: normalizedAddress } });
 
-  // 5. Register or update wallet record
-  const now = new Date().toISOString();
-  const existing = walletRegistry.get(normalizedAddress);
+  const now = new Date();
+
+  // Check for active Web2 session — link wallet to logged-in user if present
+  const session = await getServerSession(req, res, authOptions);
+  const sessionUserId = (session?.user as any)?.id ?? null;
+
+  const existingWallet = await prisma.walletAddress.findUnique({
+    where: { address: normalizedAddress },
+  });
+
   let userId: string;
 
-  if (existing) {
-    walletRegistry.set(normalizedAddress, { ...existing, chainId, verifiedAt: now });
-    userId = existing.userId;
-  } else {
-    // Derive a userId — in production, pull from NextAuth session to link Web2 account
-    userId = `user_${normalizedAddress.slice(2, 10)}`;
-    walletRegistry.set(normalizedAddress, {
-      address: normalizedAddress,
-      chainId,
-      userId,
-      verifiedAt: now,
-      registeredAt: now,
+  if (existingWallet) {
+    const updateData: any = { chainId: Number(chainId), verifiedAt: now };
+    if (sessionUserId && !existingWallet.userId) {
+      updateData.userId = sessionUserId;
+    }
+    await prisma.walletAddress.update({
+      where: { address: normalizedAddress },
+      data: updateData,
     });
+    userId = existingWallet.userId ?? sessionUserId ?? `wallet_${normalizedAddress.slice(2, 10)}`;
+  } else {
+    const newWallet = await prisma.walletAddress.create({
+      data: {
+        address: normalizedAddress,
+        chainId: Number(chainId),
+        verifiedAt: now,
+        userId: sessionUserId ?? null,
+      },
+    });
+    userId = newWallet.userId ?? `wallet_${normalizedAddress.slice(2, 10)}`;
   }
 
   return res.status(200).json({
     success: true,
     userId,
     address: normalizedAddress,
-    registeredAt: existing?.registeredAt ?? now,
+    linkedToAccount: !!sessionUserId,
+    registeredAt: existingWallet?.registeredAt ?? now,
     verifiedAt: now,
   });
 }
